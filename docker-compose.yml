@@ -54,8 +54,12 @@ services:
     environment:
       DATABASE_URL:  postgres://payments:payments@postgres:5432/payments?sslmode=disable
       RABBITMQ_URL:  amqp://guest:guest@rabbitmq:5672/
-      FAILURE_MODE:  random
-      MAX_ATTEMPTS:  "3"
+      FAILURE_MODE:  ${FAILURE_MODE:-random}
+      MAX_ATTEMPTS:  ${MAX_ATTEMPTS:-3}
+      PREFETCH_COUNT: ${PREFETCH_COUNT:-5}
+      ACQUIRER_LATENCY_MS: ${ACQUIRER_LATENCY_MS:-}
+      ACQUIRER_LATENCY_MIN_MS: ${ACQUIRER_LATENCY_MIN_MS:-200}
+      ACQUIRER_LATENCY_MAX_MS: ${ACQUIRER_LATENCY_MAX_MS:-500}
     depends_on:
       postgres:
         condition: service_healthy

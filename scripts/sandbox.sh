@@ -231,6 +231,38 @@ cmd_demo_retry() {
   fi
 }
 
+cmd_demo_backpressure() {
+  local count="${1:-20}"
+  local amount="${2:-4999}"
+
+  hdr "demo: backpressure (${count} pagamentos)"
+  info "para visualizar melhor: ACQUIRER_LATENCY_MS=2000 docker compose up --build"
+  info "acompanhe payments.process em http://localhost:15672"
+  echo ""
+
+  local accepted=0
+  for i in $(seq 1 "$count"); do
+    local idem="load-$(date +%s%N)-$i"
+    local body="{\"idempotency_key\":\"$idem\",\"amount\":$amount,\"merchant_id\":\"MERCHANT_LOAD\",\"card_last_four\":\"4242\"}"
+    local resp http_code json tx_id
+    resp=$(curl -s -w "\n%{http_code}" -X POST "$API/v1/payments" \
+      -H "Content-Type: application/json" -d "$body")
+    http_code=$(echo "$resp" | tail -1)
+    json=$(echo "$resp" | sed '$d')
+    tx_id=$(extract_id "$json")
+    if [[ "$http_code" == 2* ]]; then
+      accepted=$((accepted + 1))
+      echo -e "  ${GREEN}HTTP $http_code${RESET} ${tx_id:0:8} amount=${amount}c"
+    else
+      echo -e "  ${YELLOW}HTTP $http_code${RESET} request=$i"
+    fi
+  done
+
+  echo ""
+  ok "submetidos: $accepted/$count"
+  cmd_reconcile
+}
+
 cmd_demo_full() {
   hdr "demo completo"
 
@@ -276,6 +308,7 @@ ${BOLD}demos:${RESET}
   demo:idempotency                 mostra dedup por idempotency key
   demo:fraud                       3 cenários de bloqueio antifraud
   demo:retry                       acompanha retry + settlement em tempo real
+  demo:backpressure [n] [amount]   gera carga para observar fila/prefetch
   demo:full                        roda tudo em sequência
 
   help                             este menu
@@ -321,6 +354,7 @@ while true; do
     demo:idempotency)  cmd_demo_idempotency ;;
     demo:fraud)        cmd_demo_fraud ;;
     demo:retry)        cmd_demo_retry ;;
+    demo:backpressure) cmd_demo_backpressure "$arg1" "$arg2" ;;
     demo:full)         cmd_demo_full ;;
     help|h|\?)         print_help ;;
     exit|quit|q)       echo "bye"; exit 0 ;;

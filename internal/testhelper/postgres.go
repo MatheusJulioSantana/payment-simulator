@@ -27,7 +27,7 @@ import (
 // Use em TestMain via NewPostgresForMain, ou diretamente em testes individuais.
 func NewPostgres(tb testing.TB) (*db.Pool, func()) {
 	tb.Helper()
-	pool, cleanup := startPostgres(func(msg string) { tb.Log(msg) }, func(msg string) { tb.Fatalf(msg) })
+	pool, cleanup := startPostgres(func(msg string) { tb.Log(msg) }, func(msg string) { tb.Fatal(msg) })
 	return pool, cleanup
 }
 

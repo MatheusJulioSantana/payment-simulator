@@ -78,9 +78,14 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 	if !decision.Approved {
 		tx.Status = payment.StatusFailed
 		tx.FailureReason = "fraud: " + decision.Reason
-		_ = h.db.InsertTransaction(ctx, tx)
-		_, _ = h.db.RegisterIdempotencyKey(ctx, req.IdempotencyKey, tx.ID)
-		_ = h.db.InsertTimelineEvent(ctx, tx.ID, payment.StatusCreated, payment.StatusFailed, tx.FailureReason)
+		if err := h.db.CreateTransactionAndRecord(ctx, tx, payment.StatusCreated, payment.StatusFailed, tx.FailureReason); err != nil {
+			if existing := h.findIdempotentTransaction(ctx, req.IdempotencyKey); existing != nil {
+				c.JSON(http.StatusOK, gin.H{"transaction": existing, "idempotent": true})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save blocked transaction"})
+			return
+		}
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error":       "payment blocked by antifraud",
 			"reason":      decision.Reason,
@@ -91,16 +96,12 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 	}
 
 	// ── Persist + idempotency key ─────────────────────────────────────────────
-	if err := h.db.InsertTransaction(ctx, tx); err != nil {
+	if err := h.db.CreateTransactionAndRecord(ctx, tx, payment.StatusCreated, payment.StatusCreated, "created"); err != nil {
+		if existing := h.findIdempotentTransaction(ctx, req.IdempotencyKey); existing != nil {
+			c.JSON(http.StatusOK, gin.H{"transaction": existing, "idempotent": true})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save transaction"})
-		return
-	}
-	if _, err := h.db.RegisterIdempotencyKey(ctx, req.IdempotencyKey, tx.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to register idempotency key"})
-		return
-	}
-	if err := h.db.InsertTimelineEvent(ctx, tx.ID, payment.StatusCreated, payment.StatusCreated, "created"); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record timeline"})
 		return
 	}
 
@@ -112,7 +113,7 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 		EnqueuedAt:     time.Now(),
 	}
 	if err := h.broker.Publish(ctx, job); err != nil {
-		_ = h.db.UpdateTransactionStatus(ctx, tx.ID, payment.StatusFailed, "broker publish error", 0)
+		_ = h.db.FailFromStatusAndRecord(ctx, tx.ID, payment.StatusCreated, "broker publish error", 0)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue payment"})
 		return
 	}
@@ -121,6 +122,14 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 		"transaction": tx,
 		"message":     "payment accepted and queued for processing",
 	})
+}
+
+func (h *Handler) findIdempotentTransaction(ctx context.Context, key string) *payment.Transaction {
+	existing, err := h.db.GetTransactionByIdempotencyKey(ctx, key)
+	if err != nil {
+		return nil
+	}
+	return existing
 }
 
 // ─── GET /v1/payments/:id ─────────────────────────────────────────────────────

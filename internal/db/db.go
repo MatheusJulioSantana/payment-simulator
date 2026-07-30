@@ -4,9 +4,9 @@
 // # Atomicidade: o problema
 //
 // Sem transação de banco, o worker faz sequencialmente:
-//   1. UPDATE transactions SET status='authorized'
-//   2. INSERT ledger_entries (debit)
-//   3. INSERT ledger_entries (credit)
+//  1. UPDATE transactions SET status='authorized'
+//  2. INSERT ledger_entries (debit)
+//  3. INSERT ledger_entries (credit)
 //
 // Se o processo morrer entre os passos 1 e 2, o reconcile vê um pagamento
 // "authorized" sem nenhuma entrada no ledger — dado inconsistente, saldo errado.
@@ -118,6 +118,21 @@ func insertTransaction(ctx context.Context, q DBTX, tx *payment.Transaction) err
 	return wrapErr("insert transaction", err)
 }
 
+// CreateTransactionAndRecord persists the initial transaction, idempotency key,
+// and first timeline event in one transaction so retries cannot observe partial
+// creation state.
+func (p *Pool) CreateTransactionAndRecord(ctx context.Context, tx *payment.Transaction, from, to payment.TransactionStatus, reason string) error {
+	return p.WithTx(ctx, func(q DBTX) error {
+		if err := insertTransaction(ctx, q, tx); err != nil {
+			return err
+		}
+		if _, err := registerIdempotencyKey(ctx, q, tx.IdempotencyKey, tx.ID); err != nil {
+			return err
+		}
+		return insertTimelineEvent(ctx, q, tx.ID, from, to, reason)
+	})
+}
+
 // UpdateTransactionStatus — usar fora de Tx só para updates isolados (ex: settled no goroutine).
 // Para authorized+ledger juntos, usar UpdateStatusTx dentro de WithTx.
 func (p *Pool) UpdateTransactionStatus(ctx context.Context, id string, status payment.TransactionStatus, failureReason string, retryCount int) error {
@@ -132,6 +147,19 @@ func updateTransactionStatus(ctx context.Context, q DBTX, id string, status paym
 		id, string(status), failureReason, retryCount,
 	)
 	return wrapErr("update transaction status", err)
+}
+
+func updateTransactionStatusIfCurrent(ctx context.Context, q DBTX, id string, from, to payment.TransactionStatus, failureReason string, retryCount int) (bool, error) {
+	tag, err := q.Exec(ctx, `
+		UPDATE transactions
+		SET status=$2, failure_reason=$3, retry_count=$4, updated_at=now()
+		WHERE id=$1 AND status=$5`,
+		id, string(to), failureReason, retryCount, string(from),
+	)
+	if err != nil {
+		return false, wrapErr("conditional update transaction status", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (p *Pool) GetTransactionByID(ctx context.Context, id string) (*payment.Transaction, error) {
@@ -249,12 +277,36 @@ func (p *Pool) AuthorizeAndRecord(ctx context.Context, txID, merchantID, currenc
 // FailAndRecord atualiza status para failed e registra na timeline atomicamente.
 // Não grava no ledger (pagamento não foi autorizado — dinheiro não moveu).
 func (p *Pool) FailAndRecord(ctx context.Context, txID string, reason string, retryCount int) error {
+	return p.FailFromStatusAndRecord(ctx, txID, payment.StatusProcessing, reason, retryCount)
+}
+
+// FailFromStatusAndRecord updates status to failed and records the source status.
+func (p *Pool) FailFromStatusAndRecord(ctx context.Context, txID string, from payment.TransactionStatus, reason string, retryCount int) error {
 	return p.WithTx(ctx, func(q DBTX) error {
 		if err := updateTransactionStatus(ctx, q, txID, payment.StatusFailed, reason, retryCount); err != nil {
 			return err
 		}
-		return insertTimelineEvent(ctx, q, txID, payment.StatusProcessing, payment.StatusFailed, reason)
+		return insertTimelineEvent(ctx, q, txID, from, payment.StatusFailed, reason)
 	})
+}
+
+// SettleAndRecord only settles transactions that are still authorized. If a
+// reversal arrived while the settlement timer was waiting, it leaves the row
+// untouched and returns settled=false.
+func (p *Pool) SettleAndRecord(ctx context.Context, txID string, retryCount int) (bool, error) {
+	settled := false
+	err := p.WithTx(ctx, func(q DBTX) error {
+		ok, err := updateTransactionStatusIfCurrent(ctx, q, txID, payment.StatusAuthorized, payment.StatusSettled, "", retryCount)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		settled = true
+		return insertTimelineEvent(ctx, q, txID, payment.StatusAuthorized, payment.StatusSettled, "batch settlement")
+	})
+	return settled, err
 }
 
 // ReverseAndRecord reverte uma autorização: status → reversed + ledger de estorno.
@@ -369,7 +421,11 @@ func (p *Pool) GetLedgerByTransaction(ctx context.Context, txID string) ([]Ledge
 // RegisterIdempotencyKey persiste a associação key → txID.
 // ON CONFLICT DO NOTHING: retorna false se a key já existia (request duplicado).
 func (p *Pool) RegisterIdempotencyKey(ctx context.Context, key, txID string) (bool, error) {
-	tag, err := p.pool.Exec(ctx, `
+	return registerIdempotencyKey(ctx, p.pool, key, txID)
+}
+
+func registerIdempotencyKey(ctx context.Context, q DBTX, key, txID string) (bool, error) {
+	tag, err := q.Exec(ctx, `
 		INSERT INTO idempotency_keys (key, transaction_id)
 		VALUES ($1, $2)
 		ON CONFLICT (key) DO NOTHING`,
@@ -384,22 +440,22 @@ func (p *Pool) RegisterIdempotencyKey(ctx context.Context, key, txID string) (bo
 // ─── Reconciliation ───────────────────────────────────────────────────────────
 
 type ReconciliationReport struct {
-	TotalTransactions  int64 `json:"total_transactions"`
-	Authorized         int64 `json:"authorized"`
-	Settled            int64 `json:"settled"`
-	Failed             int64 `json:"failed"`
-	Reversed           int64 `json:"reversed"`
+	TotalTransactions int64 `json:"total_transactions"`
+	Authorized        int64 `json:"authorized"`
+	Settled           int64 `json:"settled"`
+	Failed            int64 `json:"failed"`
+	Reversed          int64 `json:"reversed"`
 	// GrossVolumeCents: soma de tudo que foi autorizado/settled (antes de estornos)
-	GrossVolumeCents   int64 `json:"gross_volume_cents"`
+	GrossVolumeCents int64 `json:"gross_volume_cents"`
 	// ReversedVolumeCents: soma dos valores que foram estornados
 	ReversedVolumeCents int64 `json:"reversed_volume_cents"`
 	// NetVolumeCents: volume líquido = gross - reversed (o que ficou de fato)
-	NetVolumeCents     int64 `json:"net_volume_cents"`
+	NetVolumeCents int64 `json:"net_volume_cents"`
 	// LedgerNetCents: credits - reversals no ledger (deve bater com NetVolumeCents)
-	LedgerNetCents     int64 `json:"ledger_net_cents"`
+	LedgerNetCents int64 `json:"ledger_net_cents"`
 	// DeltaCents: diferença entre tx líquido e ledger líquido — deve ser 0 sempre
-	DeltaCents         int64 `json:"delta_cents"`
-	Balanced           bool  `json:"balanced"`
+	DeltaCents int64 `json:"delta_cents"`
+	Balanced   bool  `json:"balanced"`
 }
 
 // Reconcile implementa contabilidade de partidas dobradas.

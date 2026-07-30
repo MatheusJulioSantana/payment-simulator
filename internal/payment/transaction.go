@@ -25,7 +25,7 @@ var StatusTransitions = map[TransactionStatus][]TransactionStatus{
 	StatusProcessing: {StatusAuthorized, StatusFailed},
 	StatusAuthorized: {StatusSettled, StatusReversed},
 	StatusFailed:     {StatusProcessing}, // allows retry
-	StatusSettled:    {},
+	StatusSettled:    {StatusReversed},
 	StatusReversed:   {},
 }
 

@@ -159,7 +159,9 @@ func TestReverseAndRecord_ThreeLedgerEntries(t *testing.T) {
 
 // TestReconcile_BalancedAfterAuthorizations verifica o invariante financeiro:
 // SUM(transactions.amount WHERE authorized OR settled)
-//   == SUM(ledger_entries.amount WHERE type='credit')
+//
+//	== SUM(ledger_entries.amount WHERE type='credit')
+//
 // Se esse invariante quebrar, há dinheiro "perdido" ou "duplicado" no sistema.
 func TestReconcile_BalancedAfterAuthorizations(t *testing.T) {
 	ctx := context.Background()
@@ -223,7 +225,6 @@ func TestReconcile_FailuresDoNotInflateBalance(t *testing.T) {
 		t.Errorf("failed count: quero 2, tenho %d", report.Failed)
 	}
 }
-
 
 // TestReconcile_ReversalKeepsBalance é o teste que captura exatamente o bug
 // encontrado em produção: após um reversal, delta_cents voltava a -2500 porque
@@ -294,6 +295,61 @@ func TestRegisterIdempotencyKey_SecondCallReturnsFalse(t *testing.T) {
 	}
 	if ok2 {
 		t.Error("segunda inserção com mesma key devia retornar false (ON CONFLICT DO NOTHING)")
+	}
+}
+
+func TestCreateTransactionAndRecord_PersistsInitialStateAtomically(t *testing.T) {
+	ctx := context.Background()
+	testhelper.TruncateAll(t, sharedPool)
+
+	tx := newTx(3200)
+	if err := sharedPool.CreateTransactionAndRecord(ctx, tx, payment.StatusCreated, payment.StatusCreated, "created"); err != nil {
+		t.Fatalf("CreateTransactionAndRecord: %v", err)
+	}
+
+	got, err := sharedPool.GetTransactionByIdempotencyKey(ctx, tx.IdempotencyKey)
+	if err != nil {
+		t.Fatalf("GetTransactionByIdempotencyKey: %v", err)
+	}
+	assertEqual(t, "id", tx.ID, got.ID)
+
+	timeline, err := sharedPool.GetTimeline(ctx, tx.ID)
+	if err != nil {
+		t.Fatalf("GetTimeline: %v", err)
+	}
+	assertTimelineHas(t, timeline, payment.StatusCreated, payment.StatusCreated)
+}
+
+func TestSettleAndRecord_DoesNotOverwriteReversal(t *testing.T) {
+	ctx := context.Background()
+	testhelper.TruncateAll(t, sharedPool)
+
+	tx := newTx(4100)
+	testhelper.MustInsertTx(t, sharedPool, tx)
+	mustUpdateStatus(t, ctx, tx.ID, payment.StatusProcessing, "", 0)
+	_ = sharedPool.AuthorizeAndRecord(ctx, tx.ID, tx.MerchantID, tx.Currency, tx.Amount, 1)
+	_ = sharedPool.ReverseAndRecord(ctx, tx.ID, tx.MerchantID, tx.Currency, tx.Amount, payment.StatusAuthorized)
+
+	settled, err := sharedPool.SettleAndRecord(ctx, tx.ID, 1)
+	if err != nil {
+		t.Fatalf("SettleAndRecord: %v", err)
+	}
+	if settled {
+		t.Fatal("SettleAndRecord não deve assentar transação já revertida")
+	}
+
+	got, err := sharedPool.GetTransactionByID(ctx, tx.ID)
+	if err != nil {
+		t.Fatalf("GetTransactionByID: %v", err)
+	}
+	assertEqual(t, "status", string(payment.StatusReversed), string(got.Status))
+
+	report, err := sharedPool.Reconcile(ctx)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !report.Balanced {
+		t.Errorf("reconcile não balanceado após settlement skipped: delta=%d", report.DeltaCents)
 	}
 }
 

@@ -3,10 +3,15 @@
 // Pode ser escalado horizontalmente: N réplicas consomem mensagens independentes.
 //
 // Config via env:
-//   DATABASE_URL    postgres://payments:payments@postgres:5432/payments?sslmode=disable
-//   RABBITMQ_URL    amqp://guest:guest@rabbitmq:5672/
-//   FAILURE_MODE    random|always|never|flaky  (default: random)
-//   MAX_ATTEMPTS    3 (default)
+//
+//	DATABASE_URL    postgres://payments:payments@postgres:5432/payments?sslmode=disable
+//	RABBITMQ_URL    amqp://guest:guest@rabbitmq:5672/
+//	FAILURE_MODE    random|always|never|flaky  (default: random)
+//	MAX_ATTEMPTS    3 (default)
+//	PREFETCH_COUNT  5 (default)
+//	ACQUIRER_LATENCY_MS       fixed acquirer latency in milliseconds
+//	ACQUIRER_LATENCY_MIN_MS   200 (default)
+//	ACQUIRER_LATENCY_MAX_MS   500 (default)
 package main
 
 import (
@@ -16,6 +21,7 @@ import (
 	"math/rand"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -36,15 +42,28 @@ const (
 
 var (
 	maxAttempts = 3
+	prefetch    = 5
 	mode        = modeRandom
+	latency     = acquirerLatencyConfig{
+		Min: 200 * time.Millisecond,
+		Max: 500 * time.Millisecond,
+	}
 	fraudEngine = antifraud.NewEngine()
 )
+
+type acquirerLatencyConfig struct {
+	Min time.Duration
+	Max time.Duration
+}
 
 func main() {
 	ctx := context.Background()
 
-	dbURL     := getEnv("DATABASE_URL", "postgres://payments:payments@localhost:5432/payments?sslmode=disable")
+	dbURL := getEnv("DATABASE_URL", "postgres://payments:payments@localhost:5432/payments?sslmode=disable")
 	rabbitURL := getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+	maxAttempts = mustGetPositiveIntEnv("MAX_ATTEMPTS", 3)
+	prefetch = mustGetPositiveIntEnv("PREFETCH_COUNT", 5)
+	latency = mustLoadAcquirerLatency()
 
 	switch getEnv("FAILURE_MODE", "random") {
 	case "always":
@@ -55,7 +74,8 @@ func main() {
 		mode = modeFlaky
 	}
 
-	log.Printf("[worker] failure_mode=%s max_attempts=%d", getEnv("FAILURE_MODE", "random"), maxAttempts)
+	log.Printf("[worker] failure_mode=%s max_attempts=%d prefetch=%d acquirer_latency=%s",
+		getEnv("FAILURE_MODE", "random"), maxAttempts, prefetch, latency)
 
 	pool, err := db.Connect(ctx, dbURL)
 	if err != nil {
@@ -88,7 +108,7 @@ func main() {
 	}()
 
 	log.Println("[worker] consumindo payments.process...")
-	err = b.Consume(broker.QueueMain, 5, func(job broker.PaymentJob) bool {
+	err = b.Consume(broker.QueueMain, prefetch, func(job broker.PaymentJob) bool {
 		return processJob(context.Background(), pool, b, job)
 	})
 	log.Fatalf("[worker] consumer parou: %v", err)
@@ -124,7 +144,7 @@ func processJob(ctx context.Context, pool *db.Pool, b *broker.Broker, job broker
 	}
 
 	// ── Simula latência do adquirente ─────────────────────────────────────────
-	time.Sleep(time.Duration(200+rand.Intn(300)) * time.Millisecond)
+	sleepAcquirerLatency()
 
 	// ── Simula resposta do adquirente ─────────────────────────────────────────
 	failed, reason := simulateAcquirer(job.Attempt)
@@ -148,10 +168,16 @@ func processJob(ctx context.Context, pool *db.Pool, b *broker.Broker, job broker
 		go func() {
 			time.Sleep(5 * time.Second)
 			bgCtx := context.Background()
-			if err := pool.UpdateTransactionStatus(bgCtx, tx.ID, payment.StatusSettled, "", job.Attempt); err == nil {
-				_ = pool.InsertTimelineEvent(bgCtx, tx.ID, payment.StatusAuthorized, payment.StatusSettled, "batch settlement")
-				log.Printf("[worker] SETTLED tx=%s", tx.ID[:8])
+			settled, err := pool.SettleAndRecord(bgCtx, tx.ID, job.Attempt)
+			if err != nil {
+				log.Printf("[worker] SETTLEMENT ERROR tx=%s: %v", tx.ID[:8], err)
+				return
 			}
+			if settled {
+				log.Printf("[worker] SETTLED tx=%s", tx.ID[:8])
+				return
+			}
+			log.Printf("[worker] settlement skipped tx=%s status changed before batch", tx.ID[:8])
 		}()
 
 		return true
@@ -216,9 +242,69 @@ func randomReason() string {
 	return reasons[rand.Intn(len(reasons))]
 }
 
+func sleepAcquirerLatency() {
+	time.Sleep(latency.Duration())
+}
+
+func (c acquirerLatencyConfig) Duration() time.Duration {
+	if c.Max <= c.Min {
+		return c.Min
+	}
+	return c.Min + time.Duration(rand.Int63n(int64(c.Max-c.Min)+1))
+}
+
+func (c acquirerLatencyConfig) String() string {
+	if c.Min == c.Max {
+		return c.Min.String()
+	}
+	return c.Min.String() + "-" + c.Max.String()
+}
+
 func getEnv(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func mustGetPositiveIntEnv(key string, fallback int) int {
+	value := getEnv(key, "")
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed <= 0 {
+		log.Fatalf("[worker] invalid %s=%q: must be a positive integer", key, value)
+	}
+	return parsed
+}
+
+func mustGetNonNegativeIntEnv(key string, fallback int) int {
+	value := getEnv(key, "")
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 0 {
+		log.Fatalf("[worker] invalid %s=%q: must be a non-negative integer", key, value)
+	}
+	return parsed
+}
+
+func mustLoadAcquirerLatency() acquirerLatencyConfig {
+	if fixed := getEnv("ACQUIRER_LATENCY_MS", ""); fixed != "" {
+		ms := mustGetNonNegativeIntEnv("ACQUIRER_LATENCY_MS", 0)
+		d := time.Duration(ms) * time.Millisecond
+		return acquirerLatencyConfig{Min: d, Max: d}
+	}
+
+	minMS := mustGetNonNegativeIntEnv("ACQUIRER_LATENCY_MIN_MS", 200)
+	maxMS := mustGetNonNegativeIntEnv("ACQUIRER_LATENCY_MAX_MS", 500)
+	if maxMS < minMS {
+		log.Fatalf("[worker] invalid acquirer latency range: max %dms is lower than min %dms", maxMS, minMS)
+	}
+	return acquirerLatencyConfig{
+		Min: time.Duration(minMS) * time.Millisecond,
+		Max: time.Duration(maxMS) * time.Millisecond,
+	}
 }

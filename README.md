@@ -48,7 +48,7 @@ POST /v1/payments
       Worker 1           Worker 2      ← horizontal scaling (replicas: 2)
         │
         ├─ antifraud (defense-in-depth: second check in worker)
-        ├─ simulate acquirer latency (200–500ms random)
+        ├─ simulate acquirer latency (configurable; 200–500ms default)
         │
         ├─ SUCCESS → AuthorizeAndRecord (single Postgres Tx):
         │              UPDATE status=authorized
@@ -145,6 +145,22 @@ Reversals add a third entry (`reversal`). The reconciliation query compares `SUM
 | `never` | always succeeds | test happy path |
 | `flaky` | fails attempts 1–2, succeeds on 3rd | test retry + backoff |
 
+### Worker tuning env vars
+
+| Var | Default | Description |
+|---|---:|---|
+| `MAX_ATTEMPTS` | `3` | max acquirer attempts before DLQ |
+| `PREFETCH_COUNT` | `5` | unacked RabbitMQ messages held by each worker |
+| `ACQUIRER_LATENCY_MS` | unset | fixed simulated acquirer latency; overrides min/max |
+| `ACQUIRER_LATENCY_MIN_MS` | `200` | minimum randomized acquirer latency |
+| `ACQUIRER_LATENCY_MAX_MS` | `500` | maximum randomized acquirer latency |
+
+To observe backpressure, increase latency and watch queue depth in RabbitMQ:
+
+```bash
+ACQUIRER_LATENCY_MS=2000 docker compose up --build
+```
+
 ## Running tests
 
 ```bash
@@ -239,7 +255,7 @@ Watch `payments.process` queue depth grow under load, and `payments.dlq` accumul
 
 - [ ] **Queue persistence across restarts** — jobs waiting for retry in memory are lost if the worker dies. Options: use RabbitMQ's durable queues with visibility timeout, or implement a Postgres-backed outbox pattern.
 - [ ] **Distributed circuit breaker** — each worker instance holds its own in-memory circuit breaker. With 3 replicas, each needs to independently discover that the acquirer is down. Redis would let them share state.
-- [ ] **Acquirer latency simulation** — add configurable slow responses (e.g. `ACQUIRER_LATENCY_MS=2000`) to observe worker pool backpressure: how many goroutines block, when the queue starts backing up, how prefetch count affects throughput.
+- [x] **Acquirer latency simulation** — configurable slow responses (e.g. `ACQUIRER_LATENCY_MS=2000`) to observe worker pool backpressure: how many workers block, when the queue starts backing up, and how prefetch count affects throughput.
 - [ ] **Prometheus metrics** — expose `payments_submitted_total`, `payments_authorized_total`, `payments_failed_total`, `processing_latency_histogram` at `/metrics`.
 - [ ] **Redis idempotency store** — lower latency than Postgres for the hot path; TTL-based eviction instead of manual cleanup.
 - [ ] **`go test -race` in CI** — GitHub Actions workflow running unit + integration tests with race detector.
